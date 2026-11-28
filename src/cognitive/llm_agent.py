@@ -1,4 +1,6 @@
+import copy
 import json
+import re
 import time
 import asyncio
 import httpx
@@ -23,7 +25,7 @@ DEFAULT_ERROR_REPORT = {
 
 SYSTEM_PROMPT = """
 You are AegisNet's Cognitive Engine, an expert in ATM network fraud and security. Analyze the given network flow data and provide a threat analysis from an ATM banking perspective (e.g., suspecting card skimming, jackpotting, or malware C2).
-DO NOT use the word "BEGIN" under any circumstances. If the flow is safe, use the word "NORMAL" or "SAFE".
+If the flow looks benign, say so explicitly using the word "NORMAL" or "SAFE".
 Respond ONLY with a valid JSON object strictly adhering to this schema:
 {
   "Threat_Analysis": "A brief explanation of the likely attack.",
@@ -42,20 +44,19 @@ class CognitiveEngine:
         """
         Main entry point for threat analysis. Honors rate limits and handles fallbacks.
         """
+        # Hold the lock while waiting so concurrent threats are queued one per
+        # LLM_MIN_INTERVAL_SEC instead of being answered with a fake "engine unavailable" report.
         async with self._lock:
-            now = time.time()
-            elapsed = now - self.last_call_time
+            elapsed = time.time() - self.last_call_time
             if elapsed < LLM_MIN_INTERVAL_SEC:
-                logger.warning(f"LLM rate limited. Throttling... (elapsed: {elapsed:.2f}s)")
-                return DEFAULT_ERROR_REPORT
-                
+                await asyncio.sleep(LLM_MIN_INTERVAL_SEC - elapsed)
             self.last_call_time = time.time()
-            
+
         try:
             return await self._call_with_fallback(flow_data)
         except Exception as e:
             logger.error(f"Cognitive Engine critical failure: {e}")
-            return DEFAULT_ERROR_REPORT
+            return copy.deepcopy(DEFAULT_ERROR_REPORT)
 
     async def _call_with_fallback(self, flow_data: dict) -> dict:
         prompt = f"Analyze this network flow:\n{json.dumps(flow_data)}"
@@ -82,7 +83,7 @@ class CognitiveEngine:
         except Exception as e:
             logger.error(f"Gemini fallback failed: {e}")
             
-        return DEFAULT_ERROR_REPORT
+        return copy.deepcopy(DEFAULT_ERROR_REPORT)
             
     async def _call_groq(self, prompt: str) -> dict:
         if not GROQ_API_KEY:
@@ -108,11 +109,11 @@ class CognitiveEngine:
             resp = await client.post(url, headers=headers, json=payload)
             
             if resp.status_code == 429:
-                retry_after = resp.headers.get("retry-after")
-                if retry_after:
-                    await asyncio.sleep(float(retry_after))
-                else:
-                    await asyncio.sleep(2.0)
+                try:
+                    delay = float(resp.headers.get("retry-after", 2.0))
+                except ValueError:
+                    delay = 2.0
+                await asyncio.sleep(min(delay, 5.0))  # cap so a huge Retry-After can't stall the pipeline
                 raise Exception("429 Too Many Requests from Groq")
                 
             resp.raise_for_status()
@@ -131,9 +132,10 @@ class CognitiveEngine:
         if not GEMINI_API_KEY:
             raise ValueError("Missing GEMINI_API_KEY")
             
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
         headers = {
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY
         }
         
         payload = {
@@ -176,12 +178,40 @@ class CognitiveEngine:
 
 engine = CognitiveEngine()
 
-COPILOT_SYSTEM_PROMPT = """If the user asks to isolate or reconnect an ATM, you must return a JSON object with this exact schema: `{"response": "your text", "action": {"type": "isolate_host" | "reconnect_host", "target": "ATM-XX"}}`. If no action is needed, return `{"response": "your text", "action": null}`."""
+COPILOT_SYSTEM_PROMPT = """You are the AegisNet SOC copilot. If the user asks to isolate or reconnect an ATM, you must return a JSON object with this exact schema: {"response": "your text", "action": {"type": "isolate_host" | "reconnect_host", "target": "ATM-XX"}}. If no action is needed, return {"response": "your text", "action": null}. Respond with JSON only."""
+
+_ALLOWED_ACTIONS = {"isolate_host", "reconnect_host"}
+_ENDPOINT_ID_RE = re.compile(r"^ATM-[A-Z0-9-]{2,20}$")
+_COPILOT_ERROR = {"response": "Error processing request.", "action": None}
+
+
+def _sanitize_copilot_result(parsed) -> dict:
+    """LLM output is untrusted: only well-formed, allow-listed actions may reach the SOAR layer."""
+    if not isinstance(parsed, dict):
+        return dict(_COPILOT_ERROR)
+    response = parsed.get("response")
+    if not isinstance(response, str) or not response:
+        response = "Done."
+    action = parsed.get("action")
+    if isinstance(action, dict):
+        a_type = action.get("type")
+        target = str(action.get("target", "")).strip().upper()
+        if a_type in _ALLOWED_ACTIONS and _ENDPOINT_ID_RE.match(target):
+            action = {"type": a_type, "target": target}
+        else:
+            action = None
+    else:
+        action = None
+    return {"response": response, "action": action}
+
 
 async def chat_with_copilot(message: str):
-    if not GROQ_API_KEY and GEMINI_API_KEY:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-        headers = {"Content-Type": "application/json"}
+    if not GROQ_API_KEY and not GEMINI_API_KEY:
+        return {"response": "Copilot unavailable: set GROQ_API_KEY or GEMINI_API_KEY.", "action": None}
+
+    if not GROQ_API_KEY:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+        headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
         payload = {
             "system_instruction": {"parts": [{"text": COPILOT_SYSTEM_PROMPT}]},
             "contents": [{"parts": [{"text": message}]}],
@@ -193,10 +223,10 @@ async def chat_with_copilot(message: str):
                 resp.raise_for_status()
                 data = resp.json()
                 content = data["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(content)
+                return _sanitize_copilot_result(json.loads(content))
             except Exception as e:
                 logger.error(f"Copilot Gemini failed: {e}")
-                return {"response": "Error processing request.", "action": None}
+                return dict(_COPILOT_ERROR)
 
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
@@ -218,7 +248,7 @@ async def chat_with_copilot(message: str):
             resp.raise_for_status()
             data = resp.json()
             content = data["choices"][0]["message"]["content"]
-            return json.loads(content)
+            return _sanitize_copilot_result(json.loads(content))
         except Exception as e:
             logger.error(f"Copilot Groq failed: {e}")
-            return {"response": "Error processing request.", "action": None}
+            return dict(_COPILOT_ERROR)

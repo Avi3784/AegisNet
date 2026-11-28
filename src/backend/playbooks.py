@@ -8,8 +8,12 @@ async def evaluate_playbooks(event_data: dict):
     Checks rules and triggers actions based on event data.
     """
     # Look at the root or the nested event dict
+    if not isinstance(event_data, dict):
+        return
     event = event_data.get("event", event_data)
-    command_line = event.get("command_line", "").lower()
+    if not isinstance(event, dict):
+        return
+    command_line = str(event.get("command_line") or "").lower()
     
     if "powershell.exe" in command_line:
         target_ip = event.get("host_ip", "Unknown")

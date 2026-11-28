@@ -1,16 +1,16 @@
 import asyncio
+import json
 import logging
+import os
 import pandas as pd
-import xgboost as xgb
 import joblib
 import time
 import base64
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, Response
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-import io
 import datetime
-from src.backend.auth import router as auth_router, get_current_user, require_admin
+from src.backend.auth import router as auth_router, get_current_user, require_admin, decode_token
 from src.backend.reports import router as reports_router
 from src.config import MODEL_DIR, DATA_PROCESSED, FEATURE_COLUMNS, WS_FLOW_TEMPLATE, WS_THREAT_TEMPLATE
 from src.backend.connection_manager import manager
@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 # Shared model references loaded at startup
 _model = None
 _scaler = None
+_background_tasks: set = set()
 
 def _ensure_synthetic_csv(csv_path):
     """Generate a small synthetic CSV if the real one is missing (e.g. cloud deploy)."""
@@ -121,55 +122,82 @@ app = FastAPI(title="AegisNet API", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(reports_router)
 
-# CORS config
+# CORS config. Auth is a Bearer header (no cookies), so credentialed CORS isn't needed -
+# and "*" combined with allow_credentials=True is rejected by browsers anyway.
+_cors_origins = [o.strip() for o in os.getenv("AEGIS_CORS_ORIGINS", "*").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 @app.websocket("/ws/live-feed")
-async def websocket_endpoint(websocket: WebSocket):
+async def websocket_endpoint(websocket: WebSocket, token: str = ""):
+    # Browsers can't set an Authorization header on a WebSocket, so the JWT comes as ?token=
+    user = decode_token(token) if token else None
+    if user is None:
+        await websocket.close(code=1008)  # policy violation
+        return
     await manager.connect(websocket)
     try:
         while True:
             # Keep connection open and handle incoming messages if any
             data = await websocket.receive_text()
-            # Try to parse and evaluate playbooks for incoming ws messages
+            # Only admins may push events that trigger SOAR playbooks (host isolation, webhooks)
+            if user.get("role") != "admin":
+                continue
             try:
-                import json
                 payload = json.loads(data)
                 await evaluate_playbooks(payload)
             except Exception:
                 pass
 
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket)
 
 
+def _to_float(val, default=0.0):
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    return 1e9 if f in (float("inf"), float("-inf")) else f
+
+
 @app.post("/api/inject")
-async def inject_threat(payload: dict):
+async def inject_threat(payload: dict, current_user: dict = Depends(get_current_user)):
     """
     Inject a synthetic flow directly into the pipeline.
     Expects: { "attack_type": str, "features": { <19 feature cols> } }
-    Bypasses the CSV loop — useful for live threat testing.
+    Bypasses the CSV loop — useful for live threat testing. Requires a valid login: an open
+    endpoint here would let anyone trigger LLM calls, fake alerts and firewall blocks.
     """
-    attack_type = payload.get("attack_type", "Synthetic Attack")
+    attack_type = str(payload.get("attack_type", "Synthetic Attack"))[:100]
     features = payload.get("features", {})
+    if not isinstance(features, dict):
+        raise HTTPException(status_code=422, detail="'features' must be an object")
 
-    # Sanitize — replace Inf with large number
-    clean = {}
-    for col in FEATURE_COLUMNS:
-        val = float(features.get(col, 0.0))
-        clean[col] = 1e9 if val == float('inf') else val
+    # Sanitize - non-numeric / NaN -> 0, Inf -> large number
+    clean = {col: _to_float(features.get(col, 0.0)) for col in FEATURE_COLUMNS}
 
-    # Run model
-    df_row = pd.DataFrame([clean])[FEATURE_COLUMNS]
-    scaled = _scaler.transform(df_row)
-    prediction = 1  # Force prediction to 1 for simulated attacks
+    # Run the real model so the caller can see what it actually thinks of the flow.
+    model_prediction = None
+    if _model is not None and _scaler is not None:
+        try:
+            df_row = pd.DataFrame([clean])[FEATURE_COLUMNS]
+            model_prediction = int(_model.predict(_scaler.transform(df_row.values))[0])
+        except Exception as e:
+            logger.warning(f"Model inference failed for injected flow: {e}")
+
+    # Injected flows are always shown as attacks for demo purposes.
+    prediction = 1
 
     # Broadcast flow event
     flow_msg = WS_FLOW_TEMPLATE.copy()
@@ -186,16 +214,17 @@ async def inject_threat(payload: dict):
     await manager.broadcast(flow_msg)
     insert_flow(flow_msg)
 
-    # Always treat injected flows as threats for demo purposes
     cognitive_report = await cognitive_engine.analyze_threat(clean)
     threat_msg = WS_THREAT_TEMPLATE.copy()
     threat_msg["timestamp"] = int(time.time() * 1000)
     threat_msg["attack_type"] = attack_type
     threat_msg["cognitive_report"] = cognitive_report
+    threat_msg["flow"] = flow_msg["flow"]
+    threat_msg["features"] = clean
     await manager.broadcast(threat_msg)
     insert_threat(threat_msg)
 
-    # Auto-block the IP
+    # Auto-block the IP (block_ip validates it and returns False for garbage)
     src_ip = flow_msg["flow"]["src_ip"]
     newly_blocked = blocker.block_ip(src_ip, attack_type)
     
@@ -216,17 +245,21 @@ async def inject_threat(payload: dict):
 
     await evaluate_playbooks(payload)
 
-    return {"status": "injected", "prediction": prediction, "attack_type": attack_type}
+    return {
+        "status": "injected",
+        "prediction": prediction,            # forced to 1 for the demo
+        "model_prediction": model_prediction,  # what the trained model actually predicted (None if unavailable)
+        "attack_type": attack_type
+    }
 
 
 @app.post("/api/sandbox/detonate")
 async def sandbox_detonate(payload: dict, current_user: dict = Depends(get_current_user)):
     try:
-        raw_b64 = payload.get("payload", "")
-        # Validate base64 by trying to decode it
-        decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+        # Validate that the payload is base64 (the analysis below is still a mock)
+        base64.b64decode(payload.get("payload", ""), validate=True)
     except Exception:
-        pass # Ignore decode errors for mock
+        raise HTTPException(status_code=422, detail="payload must be base64-encoded")
     
     return {
         "status": "analyzed",
@@ -236,28 +269,34 @@ async def sandbox_detonate(payload: dict, current_user: dict = Depends(get_curre
 
 @app.get('/api/model/validation')
 async def model_validation():
+    """Report the metrics produced by the last training run (models/metrics.json), not hard-coded claims."""
+    metrics = {}
+    try:
+        with open(MODEL_DIR / "metrics.json") as f:
+            raw = json.load(f)
+        metrics = {
+            "accuracy": raw.get("accuracy"),
+            "precision": raw.get("precision"),
+            "recall": raw.get("recall"),
+            "f1": raw.get("f1_score", raw.get("f1")),
+        }
+    except Exception as e:
+        logger.warning(f"Could not read models/metrics.json: {e}")
+
     return {
         'dataset': 'CIC-IDS-2017 (Canadian Institute for Cybersecurity)',
         'subset': '3-class: Brute-Force (Patator), DoS (Hulk/GoldenEye/Slowloris), PortScan',
-        'total_samples': 461798,
         'train_test_split': '80/20 stratified',
         'model_architecture': 'Ensemble (XGBoost + LightGBM + RandomForest) with Hard Voting',
         'scaler': 'RobustScaler (handles outliers better than StandardScaler)',
-        'feature_count': 19,
-        'metrics': {
-            'accuracy': 0.9964,
-            'precision': 0.9942,
-            'recall': 0.9981,
-            'f1': 0.9961,
-            'roc_auc': 0.9995
-        },
-        'cross_validation': '5-fold Cross-Validation (Average Accuracy: 99.5%)',
-        'validation_methodology': 'We used 20% of the data to test the model. We made sure both normal traffic and attack traffic were equally represented to ensure accuracy.',
+        'feature_count': len(FEATURE_COLUMNS),
+        'metrics': metrics,
+        'validation_methodology': 'Metrics are measured on a 20% stratified hold-out split of the processed dataset (see models/metrics.json).',
         'limitations': [
             'Trained on 2017 data; completely new attack types from 2024+ might not be caught perfectly.',
-            'The dataset has mostly normal (safe) traffic, but we balanced it during training.',
+            'The dataset has mostly normal (safe) traffic, so results on a hold-out split may overstate real-world performance.',
             'It checks network flow data, not the actual contents of encrypted files.',
-            'The system continuously learns and updates itself to catch new threats.'
+            'Analyst feedback is queued and applied the next time the model is retrained.'
         ]
     }
 
@@ -271,14 +310,20 @@ async def get_history(current_user: dict = Depends(get_current_user)):
 
 @app.post("/api/chat")
 async def chat_endpoint(payload: dict, current_user: dict = Depends(get_current_user)):
-    message = payload.get("message", "")
+    message = str(payload.get("message", "")).strip()
+    if not message:
+        raise HTTPException(status_code=422, detail="message is required")
     result = await chat_with_copilot(message)
-    if result and result.get("action"):
+    action = result.get("action") if result else None
+    # Host isolation/reconnection changes fleet state, so it is admin-only even though chat is open to analysts.
+    if action and current_user.get("role") == "admin":
         await manager.broadcast({
             "type": "playbook_action", 
-            "action": result["action"]["type"], 
-            "endpointId": result["action"]["target"]
+            "action": action["type"], 
+            "endpointId": action["target"]
         })
+    elif action:
+        result["response"] += " (Isolation/reconnect actions require an admin account.)"
     return {"response": result.get("response") if result else "Error"}
 
 @app.get("/api/pcap/{threat_id}")
@@ -288,7 +333,7 @@ async def download_pcap(threat_id: int):
     pcap_content = (
         f"--- AEGISNET SYNTHETIC FORENSIC PCAP EXPORT ---\n"
         f"Timestamp Reference: {threat_id}\n"
-        f"Exported At: {datetime.datetime.utcnow().isoformat()}Z\n"
+        f"Exported At: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n"
         f"Format: Text/HexDump\n\n"
         f"0000   45 00 00 3c 1c 46 40 00 40 06 b1 e6 c0 a8 00 68  E..<._F@.@.....h\n"
         f"0010   c0 a8 00 01 04 d2 00 50 00 00 00 00 00 00 00 00  .......P........\n"
@@ -305,10 +350,13 @@ async def download_pcap(threat_id: int):
 @app.post("/api/feedback")
 async def ml_feedback(payload: dict, current_user: dict = Depends(get_current_user)):
     threat_id = payload.get("threat_id")
-    is_true_positive = payload.get("is_true_positive", True)
+    is_true_positive = bool(payload.get("is_true_positive", True))
     insert_ml_feedback(threat_id, is_true_positive)
-    asyncio.create_task(retrain_model_incremental(payload))
-    return {"status": "success", "message": "Feedback recorded. Model will be retrained during next cycle."}
+    # Keep a reference so the task can't be garbage-collected mid-flight
+    task = asyncio.create_task(retrain_model_incremental(payload))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return {"status": "success", "message": "Feedback recorded. It will be included the next time the model is retrained."}
 
 @app.get("/api/settings")
 async def get_settings_api(current_user: dict = Depends(require_admin)):
@@ -322,7 +370,10 @@ async def get_settings_api(current_user: dict = Depends(require_admin)):
 @app.post("/api/settings")
 async def set_settings_api(payload: dict, current_user: dict = Depends(require_admin)):
     if "webhook_url" in payload:
-        set_setting("webhook_url", payload["webhook_url"])
+        url = str(payload["webhook_url"] or "").strip()
+        if url and not url.lower().startswith(("http://", "https://")):
+            raise HTTPException(status_code=422, detail="webhook_url must be an http(s) URL")
+        set_setting("webhook_url", url)
     if "strict_firewall" in payload:
         set_setting("strict_firewall", "true" if payload["strict_firewall"] else "false")
     return {"status": "success"}

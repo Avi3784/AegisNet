@@ -20,4 +20,5 @@ ENV PORT=7860
 EXPOSE 7860
 
 # Run the FastAPI backend
-CMD ["uvicorn", "src.backend.main:app", "--host", "0.0.0.0", "--port", "7860"]
+# Shell form so $PORT is expanded (docker-compose sets PORT=8000; Spaces uses the 7860 default)
+CMD ["sh", "-c", "uvicorn src.backend.main:app --host 0.0.0.0 --port ${PORT:-7860}"]

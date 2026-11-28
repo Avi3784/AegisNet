@@ -3,8 +3,16 @@ import asyncio
 from src.cognitive.llm_agent import CognitiveEngine, DEFAULT_ERROR_REPORT
 
 @pytest.mark.asyncio
-async def test_cognitive_engine_positive():
+async def test_cognitive_engine_positive(monkeypatch):
     engine = CognitiveEngine()
+
+    # Stub the provider so the test checks our schema handling rather than silently
+    # passing on DEFAULT_ERROR_REPORT (which also has 2 mitigation steps) when no API key is set.
+    good = {"Threat_Analysis": "SYN flood against an ATM host", "Confidence_Validation": "High",
+            "Recommended_Mitigation": ["Block source IP", "Rate-limit SYN packets"],
+            "MITRE_Techniques": ["T1498 Network Denial of Service"]}
+    async def fake_groq(self, prompt): return good
+    monkeypatch.setattr(CognitiveEngine, "_call_groq", fake_groq)
     
     # Real flagged flow row
     flow_data = {
@@ -37,6 +45,7 @@ async def test_cognitive_engine_positive():
     assert "Recommended_Mitigation" in result
     assert isinstance(result["Recommended_Mitigation"], list)
     assert len(result["Recommended_Mitigation"]) == 2
+    assert result["Threat_Analysis"] == good["Threat_Analysis"]  # proves the provider path ran
 
 @pytest.mark.asyncio
 async def test_cognitive_engine_negative(monkeypatch):

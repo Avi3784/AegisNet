@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Monitor, Lock, Unlock, Terminal, Activity } from 'lucide-react';
+import { API_URL } from './config';
 
 const ATMIllustration = ({ status }) => {
   return (
@@ -196,16 +197,17 @@ const EndpointCard = ({ ep, onIsolate, onReconnect, handleSandboxDetonate, isHon
   );
 };
 
-export default function Endpoints({ endpoints, onIsolate, onReconnect }) {
+export default function Endpoints({ endpoints, onIsolate, onReconnect, token }) {
   const handleSandboxDetonate = async (base64) => {
     try {
-      const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/sandbox/detonate`, {
+      const res = await fetch(`${API_URL}/api/sandbox/detonate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
         body: JSON.stringify({ payload: base64 })
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      alert(`Sandbox Analysis:\n\nExtracted Strings:\n${data.extracted_strings?.join('\\n') || 'None'}`);
+      alert(`Sandbox Analysis:\n\nExtracted Strings:\n${data.extracted_strings?.join('\n') || 'None'}`);
     } catch(e) {
       alert("Sandbox request failed.");
     }

@@ -17,7 +17,7 @@ async def fire_webhook(threat_data, webhook_url):
                 "fields": [
                     {
                         "name": "Source IP",
-                        "value": threat_data.get("flow", {}).get("src_ip", "Unknown"),
+                        "value": str(threat_data.get("flow", {}).get("src_ip") or "Unknown"),
                         "inline": True
                     },
                     {
@@ -27,7 +27,8 @@ async def fire_webhook(threat_data, webhook_url):
                     },
                     {
                         "name": "AI Analysis",
-                        "value": threat_data.get("cognitive_report", {}).get("Threat_Analysis", "No analysis available.")[:1000]
+                        # Discord rejects empty field values, so fall back when the analysis is blank.
+                        "value": (threat_data.get("cognitive_report", {}).get("Threat_Analysis") or "No analysis available.")[:1000]
                     }
                 ],
                 "footer": {

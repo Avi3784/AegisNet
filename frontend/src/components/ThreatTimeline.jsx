@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { AlertTriangle, Clock, MessageSquareText, Download } from 'lucide-react';
 import anime from 'animejs';
 import ChatbotModal from './ChatbotModal';
+import { API_URL } from '../config';
 
 const ThreatTimeline = ({ threats, token }) => {
   const [selectedThreat, setSelectedThreat] = useState(null);
@@ -103,7 +104,7 @@ const ThreatTimeline = ({ threats, token }) => {
                   <motion.button 
                     whileHover={{ scale: 1.03 }}
                     whileTap={{ scale: 0.97 }}
-                    onClick={() => window.open(`http://localhost:8000/api/pcap/${threat.timestamp}`, '_blank')}
+                    onClick={() => window.open(`${API_URL}/api/pcap/${threat.timestamp}`, '_blank')}
                     className="text-xs text-violet-400 hover:text-violet-300 flex items-center gap-1 bg-violet-900/20 px-2.5 py-1 rounded-lg border border-violet-500/15 transition-colors"
                   >
                     <Download size={12} />

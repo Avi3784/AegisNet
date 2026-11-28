@@ -8,6 +8,19 @@ from src.config import FEATURE_COLUMNS, FLOW_INACTIVITY_TIMEOUT_SEC, DATA_PROCES
 
 logger = logging.getLogger(__name__)
 
+def _payload_len(pkt) -> int:
+    """
+    L4 payload size in bytes. CIC-IDS-2017 (CICFlowMeter) packet-length features are payload
+    sizes, so using len(pkt) - which includes Ethernet/IP/TCP headers - skews every length
+    feature away from what the model was trained on (e.g. a bare SYN is 0 there, ~54 here).
+    """
+    if TCP in pkt:
+        return len(pkt[TCP].payload)
+    if UDP in pkt:
+        return len(pkt[UDP].payload)
+    return 0
+
+
 class FlowState:
     def __init__(self, pkt, timestamp):
         self.start_time = timestamp
@@ -59,7 +72,7 @@ class FlowState:
         src_ip, dst_ip, _ = self._extract_ips(pkt)
         src_port, dst_port = self._extract_ports(pkt)
         
-        pkt_len = len(pkt)
+        pkt_len = _payload_len(pkt)
         
         # Determine direction
         if src_ip == self.fwd_src_ip and src_port == self.fwd_src_port and dst_ip == self.fwd_dst_ip and dst_port == self.fwd_dst_port:
@@ -139,6 +152,7 @@ class FlowTracker:
         self.active_flows = {}
         self.timeout_sec = timeout_sec
         self.finished_flows = []
+        self._last_timeout_scan = None
         
     def _get_flow_key(self, pkt):
         if IP in pkt:
@@ -172,8 +186,11 @@ class FlowTracker:
         if not key:
             return
             
-        # Check timeouts before updating
-        self._check_timeouts(timestamp)
+        # Check timeouts before updating. Scanning every active flow on every packet is O(n^2)
+        # on big captures, so scan at most once per second of capture time.
+        if self._last_timeout_scan is None or timestamp - self._last_timeout_scan >= 1.0:
+            self._check_timeouts(timestamp)
+            self._last_timeout_scan = timestamp
         
         if key in self.active_flows:
             self.active_flows[key].update(pkt, timestamp)
