@@ -7,9 +7,22 @@ Run from the aegis root:
 """
 
 import time
+import os
 import httpx
 
 API_URL = "http://127.0.0.1:8000/api/inject"
+
+LOGIN_URL = API_URL.replace("/api/inject", "/api/auth/login")
+
+
+def _auth_headers():
+    """/api/inject requires a login. Override with AEGIS_USER / AEGIS_PASSWORD."""
+    user = os.getenv("AEGIS_USER", "admin")
+    pw = os.getenv("AEGIS_PASSWORD", "admin123")
+    r = httpx.post(LOGIN_URL, data={"username": user, "password": pw}, timeout=10.0)
+    r.raise_for_status()
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
 
 ATTACKS = [
     {
@@ -149,11 +162,12 @@ def fire_attack(attack):
     label = attack["attack_type"]
     print(f"\n[->] Firing: {label}  ({attack['src_ip']} -> {attack['dst_ip']}:{int(attack['features']['destination_port'])})")
     try:
-        resp = httpx.post(API_URL, json=attack, timeout=30.0)
+        resp = httpx.post(API_URL, json=attack, headers=_auth_headers(), timeout=30.0)
         resp.raise_for_status()
         data = resp.json()
-        verdict = "[ATTACK]" if data["prediction"] == 1 else "[NORMAL]"
-        print(f"    Model Verdict : {verdict}")
+        mp = data.get("model_prediction")
+        verdict = "[ATTACK]" if mp == 1 else "[NORMAL]" if mp == 0 else "[UNKNOWN]"
+        print(f"    Model Verdict : {verdict}  (flow is injected as an attack for the demo regardless)")
         print(f"    LLM Engaged   : Yes -- check the dashboard!")
     except Exception as e:
         print(f"    ERROR: {e}")

@@ -40,7 +40,6 @@ def train_and_evaluate():
         max_depth=6,
         learning_rate=0.1,
         random_state=42,
-        use_label_encoder=False,
         eval_metric='logloss',
         n_jobs=-1
     )
@@ -72,11 +71,13 @@ def train_and_evaluate():
     logger.info("Saving model and scaler...")
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     
-    scaler_path = MODEL_DIR / "scaler.pkl"
+    # NOT scaler.pkl: that file belongs to the deployed ensemble (src/ml/ensemble_model.py).
+    # Overwriting it with this script's separately-fitted scaler silently mis-scales every prediction.
+    scaler_path = MODEL_DIR / "scaler_xgb_only.pkl"
     joblib.dump(scaler, scaler_path)
     
     model_path = MODEL_DIR / "aegis_xgb.json"
-    model.save_model(model_path)
+    model.save_model(str(model_path))
     
     metrics_path = MODEL_DIR / "metrics.json"
     with open(metrics_path, "w") as f:

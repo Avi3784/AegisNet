@@ -20,13 +20,17 @@ Raw Packets → DPI Feature Extraction (19 features) → XGBoost Classifier
 
 AegisNet utilizes the **CIC-IDS-2017** dataset. However, to bypass severe class imbalance and allow for real-time browser demonstration on standard hardware, the model is trained on a focused 3-class subset: **Brute-Force (Patator), DoS (Hulk, GoldenEye, Slowloris), and PortScan**. 
 
-### Model Performance Metrics (Simulated Testing)
-- **Accuracy:** 96.4%
-- **Precision (Attack Class):** 94.2%
-- **Recall (Attack Class):** 98.1%
-- **F1 Score:** 96.1%
+### Model Performance Metrics (20% stratified hold-out set)
 
-*Note: The system includes a live MLOps pipeline. Users can flag false positives/negatives in the dashboard to incrementally retrain the ensemble model on the fly, effectively building a custom dataset in real-time.*
+Measured by `python -m src.ml.ensemble_model` and stored in `models/metrics.json`; the dashboard's
+validation page and the PDF report read that same file, so they always match the deployed model.
+
+- **Accuracy:** 99.85%
+- **Precision (Attack Class):** 99.70%
+- **Recall (Attack Class):** 99.52%
+- **F1 Score:** 99.61%
+
+*Note: scores on a random hold-out split of CIC-IDS-2017 tend to overstate real-world performance (flows from the same capture appear in both train and test). Analysts can flag false positives/negatives in the dashboard; those labelled flows are queued in `data/feedback.csv` and merged into the training set the next time the ensemble is retrained. The deployed hard-voting ensemble cannot be updated one sample at a time.*
 
 ---
 

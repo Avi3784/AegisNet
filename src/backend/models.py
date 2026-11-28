@@ -33,6 +33,8 @@ class Threat(Base):
     threat_analysis = Column(Text)
     confidence = Column(String)
     mitigation_json = Column(Text)
+    mitre_json = Column(Text)
+    features_json = Column(Text)
 
 class Blocklist(Base):
     __tablename__ = "blocklist"

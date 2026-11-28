@@ -1,9 +1,22 @@
 import time
+import os
 import httpx
 import random
 import copy
 
 API_URL = "http://127.0.0.1:8000/api/inject"
+
+LOGIN_URL = API_URL.replace("/api/inject", "/api/auth/login")
+
+
+def _auth_headers():
+    """/api/inject requires a login. Override with AEGIS_USER / AEGIS_PASSWORD."""
+    user = os.getenv("AEGIS_USER", "admin")
+    pw = os.getenv("AEGIS_PASSWORD", "admin123")
+    r = httpx.post(LOGIN_URL, data={"username": user, "password": pw}, timeout=10.0)
+    r.raise_for_status()
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
 
 # Global IP ranges to simulate worldwide attacks
 COUNTRY_IP_POOLS = {
@@ -105,6 +118,7 @@ def generate_threat():
 def fire_continuous(count=30, delay=1.0):
     print(f"\n[GLOBAL THREAT INJECTOR] Firing {count} randomized global threats...\n" + "="*50)
     
+    headers = _auth_headers()
     with httpx.Client() as client:
         for i in range(count):
             attack, country = generate_threat()
@@ -115,11 +129,12 @@ def fire_continuous(count=30, delay=1.0):
             print(f"      Target : {attack['dst_ip']}:{attack['features']['destination_port']}")
             
             try:
-                resp = client.post(API_URL, json=attack, timeout=10.0)
+                resp = client.post(API_URL, json=attack, headers=headers, timeout=30.0)
                 resp.raise_for_status()
                 data = resp.json()
-                verdict = "[ATTACK]" if data["prediction"] == 1 else "[NORMAL]"
-                print(f"      Verdict: {verdict}\n")
+                mp = data.get("model_prediction")
+                verdict = "[ATTACK]" if mp == 1 else "[NORMAL]" if mp == 0 else "[UNKNOWN]"
+                print(f"      Model verdict: {verdict}\n")
             except Exception as e:
                 print(f"      ERROR: {e}\n")
             

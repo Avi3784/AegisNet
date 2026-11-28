@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Bot, Send, X, Loader2, Sparkles, BookOpen, ShieldAlert } from 'lucide-react';
+import { API_URL } from '../config';
 
 const ChatbotModal = ({ isOpen, onClose, initialContext, token }) => {
   const [activeTab, setActiveTab] = useState('chat');
@@ -9,17 +10,20 @@ const ChatbotModal = ({ isOpen, onClose, initialContext, token }) => {
   const [isLoading, setIsLoading] = useState(false);
   const scrollRef = useRef(null);
 
+  // Depend on the primitive, not the initialContext object: callers pass a fresh object on every
+  // render, and the dashboard re-renders on every WebSocket message - which wiped the chat each time.
+  const attackType = initialContext?.attack_type;
   useEffect(() => {
     if (isOpen) {
       setMessages([{
         role: 'assistant',
-        content: `AegisNet Security AI here. You're investigating a ${initialContext.attack_type || 'threat'}. Ask me anything about mitigation, impact, or next steps.`
+        content: `AegisNet Security AI here. You're investigating ${attackType ? `a ${attackType}` : 'your ATM fleet'}. Ask me anything about mitigation, impact, or next steps.`
       }]);
     } else {
       setMessages([]);
       setActiveTab('chat');
     }
-  }, [isOpen, initialContext]);
+  }, [isOpen, attackType]);
 
   useEffect(() => {
     if (scrollRef.current && activeTab === 'chat') {
@@ -30,7 +34,8 @@ const ChatbotModal = ({ isOpen, onClose, initialContext, token }) => {
   const fetchReply = async (history) => {
     setIsLoading(true);
     try {
-      const res = await fetch('/api/chat', {
+      // Relative '/api/chat' only worked behind the nginx proxy; on the Vite dev server and on Vercel it hit the frontend itself.
+      const res = await fetch(`${API_URL}/api/chat`, {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
@@ -38,8 +43,11 @@ const ChatbotModal = ({ isOpen, onClose, initialContext, token }) => {
         },
         body: JSON.stringify({ message: history[history.length - 1].content })
       });
-      const data = await res.json();
-      setMessages(prev => [...prev, { role: 'assistant', content: data.response }]);
+      const data = await res.json().catch(() => ({}));
+      const reply = res.ok
+        ? data.response
+        : (res.status === 401 ? 'Your session has expired. Please log in again.' : (data.detail || 'The assistant is unavailable right now.'));
+      setMessages(prev => [...prev, { role: 'assistant', content: typeof reply === 'string' ? reply : JSON.stringify(reply) }]);
     } catch (e) {
       setMessages(prev => [...prev, { role: 'assistant', content: "Connection error. Please try again." }]);
     } finally {
@@ -58,7 +66,7 @@ const ChatbotModal = ({ isOpen, onClose, initialContext, token }) => {
     if (messages.length === 1) {
       historyForAPI = [
         { role: 'assistant', content: messages[0].content },
-        { role: 'user', content: `[SYSTEM CONTEXT - Threat: ${initialContext.attack_type || 'Unknown'}. Analysis: ${initialContext.analysis || 'None'}. Mitigation: ${initialContext.mitigation || 'None'}] \n\nUser Question: ${input}` }
+        { role: 'user', content: `[SYSTEM CONTEXT - Threat: ${initialContext?.attack_type || 'Unknown'}. Analysis: ${initialContext?.analysis || 'None'}. Mitigation: ${initialContext?.mitigation || 'None'}] \n\nUser Question: ${input}` }
       ];
     }
     

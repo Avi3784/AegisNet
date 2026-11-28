@@ -5,6 +5,7 @@ import {
   Lock, Radio, CheckCircle2, AlertTriangle, Server, Activity,
   Power, Key, Database, Trash2, Terminal, Crosshair, Play, FileCheck
 } from 'lucide-react';
+import { API_URL } from './config';
 
 export default function Settings({ token }) {
   const [activeTab, setActiveTab] = useState('alerts');
@@ -42,7 +43,7 @@ export default function Settings({ token }) {
   const handleFireAttack = async (attack, index) => {
     setFiringStatus(prev => ({...prev, [index]: 'firing'}));
     try {
-      const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/inject`, {
+      const res = await fetch(`${API_URL}/api/inject`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
         body: JSON.stringify(attack)
@@ -86,7 +87,7 @@ export default function Settings({ token }) {
 
   useEffect(() => {
     // Fetch settings on mount
-    fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/settings`, {
+    fetch(`${API_URL}/api/settings`, {
       headers: { 'Authorization': `Bearer ${token}` }
     })
       .then(res => res.json())
@@ -101,7 +102,7 @@ export default function Settings({ token }) {
   const handleSaveAlerts = async (e) => {
     if (e) e.preventDefault();
     try {
-      await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/settings`, {
+      await fetch(`${API_URL}/api/settings`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -120,7 +121,7 @@ export default function Settings({ token }) {
     const newVal = !strictMode;
     setStrictMode(newVal);
     try {
-      await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/settings`, {
+      await fetch(`${API_URL}/api/settings`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Shield, Lock, User, Loader2 } from 'lucide-react';
 import { GoogleLogin } from '@react-oauth/google';
-import { jwtDecode } from "jwt-decode";
+import { API_URL } from './config';
 
 const AuthPage = ({ onLogin }) => {
   const [username, setUsername] = useState('');
@@ -20,7 +20,7 @@ const AuthPage = ({ onLogin }) => {
       formData.append('username', username);
       formData.append('password', password);
       
-      const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/auth/login`, {
+      const res = await fetch(`${API_URL}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: formData
@@ -40,12 +40,11 @@ const AuthPage = ({ onLogin }) => {
     }
   };
 
-  const handleGoogleSuccess = (credentialResponse) => {
-    const decoded = jwtDecode(credentialResponse.credential);
-    // In a real application, you'd send this token to the backend for verification
-    // and receive a session token. For this demo, we'll log them in directly
-    // based on Google verification.
-    onLogin(credentialResponse.credential, 'admin'); // Assuming Google login = admin for demo
+  const handleGoogleSuccess = () => {
+    // The backend only accepts its own JWTs and has no Google verification endpoint, so a Google
+    // credential can't authenticate any API call. This used to log the user in as 'admin' anyway,
+    // showing admin-only UI to anyone with a Google account while every request returned 401.
+    setError('Google sign-in is not enabled on this server. Please use your username and password.');
   };
 
   const handleGoogleError = () => {

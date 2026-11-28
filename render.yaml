@@ -1,13 +1,15 @@
 services:
   - type: web
     name: aegisnet-backend
-    env: python
+    runtime: python
     buildCommand: "pip install -r requirements.txt"
     startCommand: "uvicorn src.backend.main:app --host 0.0.0.0 --port $PORT"
     plan: free
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
+      - key: AEGIS_SECRET_KEY
+        generateValue: true
       - key: GROQ_API_KEY
         sync: false
       - key: GEMINI_API_KEY

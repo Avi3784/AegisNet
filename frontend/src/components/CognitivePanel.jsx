@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { BrainCircuit, CheckCircle2, ShieldAlert, Copy, Check, HelpCircle, ThumbsUp, ThumbsDown } from 'lucide-react';
 import ChatbotModal from './ChatbotModal';
 import MitreMatrix from './MitreMatrix';
+import { API_URL } from '../config';
 
 const CognitivePanel = ({ latestThreat, token }) => {
   const [copied, setCopied] = useState(false);
@@ -25,7 +26,7 @@ const CognitivePanel = ({ latestThreat, token }) => {
     if (!latestThreat?.timestamp) return;
     setFeedbackState('submitting');
     try {
-      await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/feedback`, {
+      await fetch(`${API_URL}/api/feedback`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -34,7 +35,7 @@ const CognitivePanel = ({ latestThreat, token }) => {
         body: JSON.stringify({
           threat_id: latestThreat.timestamp,
           is_true_positive: isTruePositive,
-          features: latestThreat?.flow || {}
+          features: latestThreat?.features || {}
         })
       });
     } catch (e) {

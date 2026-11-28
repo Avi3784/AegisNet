@@ -1,56 +1,55 @@
 import asyncio
-import xgboost as xgb
-import joblib
-import pandas as pd
+import csv
 import logging
-from src.config import MODEL_DIR, FEATURE_COLUMNS
+from src.config import PROJECT_ROOT, FEATURE_COLUMNS
 
 logger = logging.getLogger(__name__)
 
+# Analyst-labelled flows. They are merged into the training set by
+# src/ml/ensemble_model.py the next time the model is retrained.
+FEEDBACK_CSV = PROJECT_ROOT / "data" / "feedback.csv"
+_write_lock = asyncio.Lock()
+
+
+def _append_sample(clean: dict, label: int, threat_id):
+    FEEDBACK_CSV.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not FEEDBACK_CSV.exists() or FEEDBACK_CSV.stat().st_size == 0
+    with open(FEEDBACK_CSV, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["threat_id", *FEATURE_COLUMNS, "binary_label"])
+        if new_file:
+            writer.writeheader()
+        writer.writerow({"threat_id": threat_id, **clean, "binary_label": label})
+
+
 async def retrain_model_incremental(feedback_data):
     """
-    Loads MODEL_DIR / ensemble_model.pkl, creates an xgb.DMatrix from the feedback flow features, 
-    trains it for a few rounds with xgb_model=existing_model, and saves it back.
+    Record an analyst's true/false-positive verdict as a labelled training sample.
+
+    The deployed model is a hard-voting ensemble (XGBoost + LightGBM + RandomForest),
+    which cannot be updated one sample at a time - the previous implementation tried to
+    call xgb.train(xgb_model=<VotingClassifier>), which always failed, and would have
+    overwritten the ensemble with a bare Booster that the pipeline cannot use. Instead the
+    sample is queued in data/feedback.csv and picked up by `python -m src.ml.ensemble_model`.
     """
     try:
-        model_path = MODEL_DIR / "ensemble_model.pkl"
-        scaler_path = MODEL_DIR / "scaler.pkl"
-        
         features = feedback_data.get("features")
-        if not features:
-            logger.warning("No features provided for retraining")
+        if not isinstance(features, dict) or not features:
+            logger.warning("No features provided for feedback sample; nothing recorded")
             return
-            
+
         clean = {}
         for col in FEATURE_COLUMNS:
-            val = float(features.get(col, 0.0))
-            clean[col] = 1e9 if val == float('inf') else val
-            
-        df = pd.DataFrame([clean])[FEATURE_COLUMNS]
-        scaler = joblib.load(scaler_path)
-        scaled_features = scaler.transform(df)
-        
+            try:
+                val = float(features.get(col, 0.0))
+            except (TypeError, ValueError):
+                val = 0.0
+            clean[col] = 1e9 if val == float("inf") else val
+
         # Label is 1 for threat, 0 for benign
         label = 1 if feedback_data.get("is_true_positive", True) else 0
-        
-        dtrain = xgb.DMatrix(scaled_features, label=[label])
-        
-        existing_model = joblib.load(model_path)
-        
-        # Get booster if scikit-learn API is used, otherwise use as is
-        if hasattr(existing_model, 'get_booster'):
-            xgb_model = existing_model.get_booster()
-            params = existing_model.get_params() if hasattr(existing_model, 'get_params') else {'objective': 'binary:logistic'}
-            # Convert compatible params or default to simple params to avoid native mismatch
-            xgb_params = {'objective': 'binary:logistic'}
-            booster = xgb.train(xgb_params, dtrain, num_boost_round=5, xgb_model=xgb_model)
-            existing_model._Booster = booster
-            joblib.dump(existing_model, model_path)
-        else:
-            booster = xgb.train({'objective': 'binary:logistic'}, dtrain, num_boost_round=5, xgb_model=existing_model)
-            joblib.dump(booster, model_path)
-            
-        logger.info(f"Model retrained incrementally with threat_id {feedback_data.get('threat_id')}")
-        
+
+        async with _write_lock:
+            await asyncio.to_thread(_append_sample, clean, label, feedback_data.get("threat_id"))
+        logger.info(f"Feedback sample queued for next retrain (threat_id={feedback_data.get('threat_id')}, label={label})")
     except Exception as e:
-        logger.error(f"Error retraining model: {e}")
+        logger.error(f"Error recording feedback sample: {e}")

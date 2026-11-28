@@ -8,3 +8,6 @@ data/aegis.db
 *.log
 .DS_Store
 frontend/dist/
+data/processed/
+data/reports/
+data/feedback.csv

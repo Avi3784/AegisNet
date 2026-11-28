@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ShieldAlert, Server, Activity, Shield, FileText, BarChart2, LayoutDashboard, LogOut, Zap, Settings as SettingsIcon, BookOpen, HelpCircle } from 'lucide-react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -16,6 +16,7 @@ import Mascot from './components/Mascot';
 import ChatbotModal from './components/ChatbotModal';
 import HelpModal from './components/HelpModal';
 import AnimeBackground from './components/AnimeBackground';
+import { API_URL, WS_URL } from './config';
 
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem('token') || null);
@@ -31,19 +32,24 @@ export default function App() {
     { id: 'ATM-02', ip: '192.168.1.102', status: 'HEALTHY', events: [] },
     { id: 'ATM-03', ip: '192.168.1.103', status: 'HEALTHY', events: [] },
     { id: 'ATM-04', ip: '192.168.1.104', status: 'HEALTHY', events: [] },
+    { id: 'ATM-99-HONEYPOT', ip: '192.168.1.109', status: 'HEALTHY', events: [] },
   ]);
   const [status, setStatus] = useState('connecting');
-  const [stats, setStats] = useState({ totalFlows: 0, threatCount: 0, blockedCount: 0 });
+  const [stats, setStats] = useState({ totalFlows: 0, threatCount: 0 });
   const wsRef = useRef(null);
 
   useEffect(() => {
     if (!token) return;
-    fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/history`, {
+    fetch(`${API_URL}/api/history`, {
       headers: { 'Authorization': `Bearer ${token}` }
     })
       .then(res => {
         if (res.status === 401) {
+          // Expired/invalid token: clear it everywhere or a reload would log straight back into a dead session
+          localStorage.removeItem('token');
+          localStorage.removeItem('role');
           setToken(null);
+          setRole(null);
           throw new Error('Unauthorized');
         }
         return res.json();
@@ -59,7 +65,6 @@ export default function App() {
         }
         if (data.blocklist) {
           setBlockedIPs(data.blocklist);
-          setStats(s => ({ ...s, blockedCount: data.blocklist.length }));
         }
       })
       .catch(err => console.error("Failed to fetch history", err));
@@ -67,9 +72,12 @@ export default function App() {
 
   useEffect(() => {
     if (!token) return;
+    let closedByUs = false;
+    let reconnectTimer = null;
+
     const connectWebSocket = () => {
-      const wsUrl = import.meta.env.VITE_WS_URL || "ws://localhost:8000/ws/live-feed";
-      const ws = new WebSocket(wsUrl);
+      // The backend requires the JWT as a query parameter (browsers can't set WS headers)
+      const ws = new WebSocket(`${WS_URL}?token=${encodeURIComponent(token)}`);
       wsRef.current = ws;
       
       ws.onopen = () => setStatus('connected');
@@ -88,29 +96,30 @@ export default function App() {
             setStats(s => ({ ...s, threatCount: s.threatCount + 1 }));
           } else if (data.type === 'block') {
             setBlockedIPs((prev) => {
-              const exists = prev.some(b => b.ip === data.ip);
-              if (exists) return prev;
+              if (prev.some(b => b.ip === data.ip)) return prev;
               const updated = [...prev, data];
               return updated.length > 100 ? updated.slice(updated.length - 100) : updated;
             });
-            setStats(s => ({ ...s, blockedCount: s.blockedCount + 1 }));
+            // blockedCount is derived from blockedIPs.length at render time (no separate counter to drift)
           } else if (data.type === 'endpoint_event') {
             setEndpoints((prev) => 
               prev.map(ep => {
                 if (ep.id === data.endpointId || (!data.endpointId && ep.id === 'ATM-01')) {
                   return {
                     ...ep,
-                    events: [...ep.events, data.command]
+                    // cap history so a long-running session doesn't grow memory without bound
+                    events: [...ep.events, data.command].slice(-50)
                   };
                 }
                 return ep;
               })
             );
-          } else if (data.type === 'playbook_action' && data.action === 'isolate_host') {
+          } else if (data.type === 'playbook_action' && (data.action === 'isolate_host' || data.action === 'reconnect_host')) {
+            const newStatus = data.action === 'isolate_host' ? 'ISOLATED' : 'HEALTHY';
             setEndpoints((prev) => 
               prev.map(ep => {
                 if (ep.id === data.endpointId || (!data.endpointId && ep.id === 'ATM-01')) {
-                  return { ...ep, status: 'ISOLATED' };
+                  return { ...ep, status: newStatus };
                 }
                 return ep;
               })
@@ -123,18 +132,23 @@ export default function App() {
       
       ws.onclose = () => {
         setStatus('disconnected');
-        setTimeout(connectWebSocket, 5000);
+        // Don't reconnect after logout/unmount (the cleanup below closes the socket on purpose)
+        if (!closedByUs) reconnectTimer = setTimeout(connectWebSocket, 5000);
       };
     };
     
     connectWebSocket();
     
-    return () => { if (wsRef.current) wsRef.current.close(); };
+    return () => {
+      closedByUs = true;
+      clearTimeout(reconnectTimer);
+      if (wsRef.current) wsRef.current.close();
+    };
   }, [token]);
 
   const handleDownloadReport = async () => {
     try {
-      const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/reports/download`, {
+      const res = await fetch(`${API_URL}/api/reports/download`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (!res.ok) throw new Error('Failed to download report');
@@ -146,6 +160,12 @@ export default function App() {
       a.click();
     } catch (e) { alert(e.message); }
   };
+
+  // Hooks must run before the early return below
+  const chatContext = useMemo(() => ({
+    threats: threats.slice(-5),
+    endpoints,
+  }), [threats, endpoints]);
 
   if (!token) {
     return <AuthPage onLogin={(t, r) => { 
@@ -187,10 +207,7 @@ export default function App() {
         isOpen={isChatOpen} 
         onClose={() => setIsChatOpen(false)} 
         token={token}
-        initialContext={{
-          threats: threats.slice(-5),
-          endpoints: endpoints
-        }}
+        initialContext={chatContext}
       />
       <HelpModal 
         isOpen={isHelpOpen} 
@@ -327,7 +344,7 @@ export default function App() {
               <StatsOverview 
                 totalFlows={stats.totalFlows} 
                 threatCount={stats.threatCount} 
-                blockedCount={stats.blockedCount} 
+                blockedCount={blockedIPs.length} 
               />
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -458,6 +475,7 @@ export default function App() {
           ) : activeTab === 'endpoints' ? (
             <Endpoints 
               key="endpoints" 
+              token={token}
               endpoints={endpoints} 
               onIsolate={(id) => setEndpoints(prev => prev.map(ep => ep.id === id ? { ...ep, status: 'ISOLATED' } : ep))}
               onReconnect={(id) => setEndpoints(prev => prev.map(ep => ep.id === id ? { ...ep, status: 'HEALTHY' } : ep))}

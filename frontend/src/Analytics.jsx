@@ -6,6 +6,7 @@ import { Brain, CheckCircle, AlertTriangle, ChevronDown, ChevronUp } from 'lucid
 const COLORS = ['#f43f5e', '#f59e0b', '#8b5cf6', '#06b6d4', '#10b981', '#ec4899'];
 
 import { generateCSuiteReport } from './components/ReportGenerator';
+import { API_URL } from './config';
 
 const Analytics = ({ threats, endpoints }) => {
   const [isGenerating, setIsGenerating] = useState(false);
@@ -14,7 +15,7 @@ const Analytics = ({ threats, endpoints }) => {
   const [showLimitations, setShowLimitations] = useState(false);
 
   useEffect(() => {
-    fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/model/validation`)
+    fetch(`${API_URL}/api/model/validation`)
       .then(res => res.json())
       .then(data => {
         setModelData(data);

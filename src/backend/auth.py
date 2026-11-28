@@ -1,12 +1,23 @@
-from datetime import datetime, timedelta
+import logging
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
 import jwt
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+import src.config  # noqa: F401  (loads .env before AEGIS_SECRET_KEY is read)
 from src.backend.db import SessionLocal
 from src.backend.models import User
 
-SECRET_KEY = "super-secret-key-for-aegisnet-demo"
+logger = logging.getLogger(__name__)
+
+# Never ship a hard-coded signing key: anyone who reads the repo could forge admin tokens.
+SECRET_KEY = os.getenv("AEGIS_SECRET_KEY")
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_urlsafe(48)
+    logger.warning("AEGIS_SECRET_KEY not set - using a random per-process key "
+                   "(logins will be invalidated on restart). Set it in .env for stable sessions.")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 120
 
@@ -21,7 +32,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def create_access_token(data: dict):
     to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
@@ -43,6 +54,17 @@ async def login(form_data: OAuth2PasswordRequestForm = Depends()):
     
     access_token = create_access_token(data={"sub": user.username, "role": user.role})
     return {"access_token": access_token, "token_type": "bearer", "role": user.role}
+
+def decode_token(token: str) -> dict | None:
+    """Return {"username", "role"} for a valid JWT, else None."""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.PyJWTError:
+        return None
+    username = payload.get("sub")
+    if username is None:
+        return None
+    return {"username": username, "role": payload.get("role")}
 
 async def get_current_user(token: str = Depends(oauth2_scheme)):
     credentials_exception = HTTPException(

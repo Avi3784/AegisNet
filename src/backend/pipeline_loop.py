@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import os
 import time
 import random
 import logging
@@ -10,9 +11,15 @@ from src.config import DATA_PROCESSED, MODEL_DIR, FEATURE_COLUMNS, WS_FLOW_TEMPL
 from src.backend.connection_manager import manager
 from src.cognitive.llm_agent import engine as cognitive_engine
 from src.intervention.auto_response import blocker
-from src.backend.db import insert_flow, insert_threat, insert_block
+from src.backend.db import insert_flow, insert_threat, insert_block, get_setting
+from src.backend.alerts import fire_webhook
 
 APT_IPS = {"192.168.1.50": "Lazarus Group", "10.0.0.99": "Cozy Bear"}
+
+# The background CSV replay is synthetic traffic with random source IPs, so by default it is
+# shown as benign (the live attacks come from /api/inject). Set AEGIS_BACKGROUND_USE_MODEL=1 to let
+# the real model classify each replayed row and drive the threat/auto-block path.
+BACKGROUND_USE_MODEL = os.getenv("AEGIS_BACKGROUND_USE_MODEL", "0").lower() in ("1", "true", "yes")
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +56,8 @@ async def run_pipeline_loop():
                         
                     # Prepare for prediction
                     df_row = pd.DataFrame([features])[FEATURE_COLUMNS]
-                    scaled_row = scaler.transform(df_row)
+                    # .values: the scaler was fitted on a plain array (no feature names)
+                    scaled_row = scaler.transform(df_row.values)
                     
                     prediction = int(model.predict(scaled_row)[0])
                     
@@ -60,8 +68,9 @@ async def run_pipeline_loop():
                     if random_ip in APT_IPS:
                         random_ip = "192.168.1.100" # Force to normal if randomly hit APT
                     
-                    # Force prediction to 0 (Normal) for auto-generated background traffic
-                    prediction = 0
+                    if not BACKGROUND_USE_MODEL:
+                        # Default demo mode: auto-generated background traffic is shown as Normal
+                        prediction = 0
                     
                     flow_msg = WS_FLOW_TEMPLATE.copy()
                     flow_msg["timestamp"] = int(time.time() * 1000)
@@ -93,6 +102,8 @@ async def run_pipeline_loop():
                         threat_msg["timestamp"] = int(time.time() * 1000)
                         threat_msg["attack_type"] = assigned_attack
                         threat_msg["cognitive_report"] = report
+                        threat_msg["flow"] = flow_msg["flow"]
+                        threat_msg["features"] = features
                         
                         await manager.broadcast(threat_msg)
                         insert_threat(threat_msg)
@@ -111,10 +122,19 @@ async def run_pipeline_loop():
                             }
                             await manager.broadcast(block_msg)
                             insert_block(src_ip, attack_type, block_msg["timestamp"])
+
+                        webhook_url = get_setting("webhook_url")
+                        if webhook_url:
+                            asyncio.create_task(fire_webhook(threat_msg, webhook_url))
                         
+            # A header-only CSV never reaches the per-row sleep above; without this the
+            # loop would spin forever and starve the event loop.
+            await asyncio.sleep(1)
         except FileNotFoundError:
             logger.error(f"CSV not found at {csv_path}. Pipeline loop cannot continue.")
             break
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"Error in pipeline loop: {e}")
             await asyncio.sleep(5)

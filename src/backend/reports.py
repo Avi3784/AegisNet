@@ -4,21 +4,42 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
+from xml.sax.saxutils import escape
+import json
+import os
+import tempfile
 from src.backend.auth import require_admin
-from src.backend.db import get_recent_threats, get_blocklist
-from src.config import PROJECT_ROOT
-import time
+from src.backend.db import count_threats, get_blocklist
+from src.config import MODEL_DIR
 from datetime import datetime
 
 router = APIRouter()
-REPORTS_DIR = PROJECT_ROOT / "data" / "reports"
-REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _fmt_ts(ms) -> str:
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OSError):
+        return str(ms)
+
+
+def _load_metrics() -> dict:
+    try:
+        with open(MODEL_DIR / "metrics.json") as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 @router.get("/api/reports/download")
 async def download_report(current_user: dict = Depends(require_admin)):
-    file_path = REPORTS_DIR / f"AegisNet_Executive_Report_{int(time.time())}.pdf"
+    # Write to a temp file that is deleted after the response is sent (previously every
+    # download left a PDF behind in data/reports forever).
+    fd, tmp_name = tempfile.mkstemp(suffix=".pdf", prefix="AegisNet_Executive_Report_")
+    os.close(fd)
+    file_path = tmp_name
     
-    doc = SimpleDocTemplate(str(file_path), pagesize=letter, rightMargin=72, leftMargin=72, topMargin=72, bottomMargin=18)
+    doc = SimpleDocTemplate(file_path, pagesize=letter, rightMargin=72, leftMargin=72, topMargin=72, bottomMargin=18)
     styles = getSampleStyleSheet()
     
     # Custom Formal Styles
@@ -51,13 +72,13 @@ async def download_report(current_user: dict = Depends(require_admin)):
     elements.append(Paragraph("AegisNet XDR", title_style))
     elements.append(Paragraph("Enterprise ATM Threat Intelligence & Defense Report", subtitle_style))
     elements.append(Spacer(1, 20))
-    elements.append(Paragraph(f"<b>Prepared By:</b> {current_user['username']} ({current_user['role'].upper()})", subtitle_style))
+    elements.append(Paragraph(f"<b>Prepared By:</b> {escape(str(current_user['username']))} ({escape(str(current_user['role'] or '').upper())})", subtitle_style))
     elements.append(Paragraph(f"<b>Date of Generation:</b> {datetime.now().strftime('%B %d, %Y - %H:%M:%S')}", subtitle_style))
     elements.append(Spacer(1, 30))
     elements.append(Paragraph("<b>CLASSIFICATION: CONFIDENTIAL / INTERNAL USE ONLY</b>", ParagraphStyle('Class', parent=subtitle_style, textColor=colors.red)))
     elements.append(PageBreak())
 
-    threats = get_recent_threats(100)
+    threat_total = count_threats()   # true total - get_recent_threats() is capped at 100
     blocks = get_blocklist()
     
     # --- 1. EXECUTIVE SUMMARY ---
@@ -65,16 +86,16 @@ async def download_report(current_user: dict = Depends(require_admin)):
     elements.append(Paragraph("This document serves as the formal threat intelligence and system validation report for the AegisNet XDR infrastructure protecting the automated teller machine (ATM) fleet. The AegisNet platform utilizes an ensemble Artificial Intelligence framework to monitor, classify, and mitigate unauthorized network intrusions in real-time.", normal_style))
     elements.append(Spacer(1, 10))
     
-    if len(threats) > 0:
+    if threat_total > 0:
         elements.append(Paragraph("Current Operational Status: ELEVATED THREAT LEVEL", alert_style))
-        elements.append(Paragraph(f"The system has successfully intercepted and mitigated {len(threats)} anomalous network flows within the recent monitoring period. Immediate administrative review of the blocklist is recommended.", normal_style))
+        elements.append(Paragraph(f"The system has successfully intercepted and mitigated {threat_total} anomalous network flows within the recent monitoring period. Immediate administrative review of the blocklist is recommended.", normal_style))
     else:
         elements.append(Paragraph("Current Operational Status: NORMAL (SAFE TRAFFIC)", safe_style))
         elements.append(Paragraph("The ATM network environment is currently stable and secure. No critical anomalies have been detected during the recent operational window.", normal_style))
     
     # --- 2. KEY THREAT METRICS ---
     elements.append(Paragraph("2. Key Threat Metrics", heading_style))
-    elements.append(Paragraph(f"<b>Total Intrusions Intercepted:</b> {len(threats)} incidents", normal_style))
+    elements.append(Paragraph(f"<b>Total Intrusions Intercepted:</b> {threat_total} incidents", normal_style))
     elements.append(Paragraph(f"<b>Total Threat Actors Blocked:</b> {len(blocks)} hosts isolated", normal_style))
     elements.append(Spacer(1, 15))
 
@@ -83,20 +104,24 @@ async def download_report(current_user: dict = Depends(require_admin)):
     elements.append(Paragraph("To ensure absolute reliability in mission-critical banking environments, the AegisNet inference engine undergoes rigorous mathematical validation.", normal_style))
     
     elements.append(Paragraph("Dataset & Baseline", subheading_style))
-    elements.append(Paragraph("The system is trained on the CIC-IDS-2017 (Canadian Institute for Cybersecurity) dataset, consisting of 461,798 raw network flows. The dataset encompasses Normal Traffic, Brute-Force, DoS, and PortScan anomalies.", normal_style))
+    elements.append(Paragraph("The system is trained on a subset of the CIC-IDS-2017 (Canadian Institute for Cybersecurity) dataset covering Normal Traffic, Brute-Force, DoS, and PortScan flows.", normal_style))
     
     elements.append(Paragraph("Machine Learning Architecture", subheading_style))
     elements.append(Paragraph("AegisNet utilizes a Hard Voting Ensemble classifier integrating XGBoost, LightGBM, and RandomForest. Features are normalized via RobustScaler to handle extreme traffic outliers effectively.", normal_style))
     
-    elements.append(Paragraph("Stratified Cross-Validation Results", subheading_style))
-    elements.append(Paragraph("The following metrics are derived from a 5-Fold Stratified Cross-Validation methodology, proving the model's efficacy:", normal_style))
+    elements.append(Paragraph("Hold-out Test Results", subheading_style))
+    elements.append(Paragraph("The following metrics were measured on a 20% stratified hold-out split of the processed dataset during the last training run:", normal_style))
     
+    m = _load_metrics()
+    def pct(key):
+        v = m.get(key)
+        return f"{v * 100:.2f}%" if isinstance(v, (int, float)) else "n/a"
     cv_data = [
         ["Metric", "Score", "Interpretation"],
-        ["Accuracy", "99.6%", "Overall correctness in distinguishing normal vs. threat traffic."],
-        ["Precision", "99.4%", "Extremely low false positive rate. Safe traffic is rarely blocked."],
-        ["Recall", "99.8%", "Extremely low false negative rate. Almost all threats are caught."],
-        ["ROC-AUC", "99.9%", "Near-perfect ability to differentiate between classes."]
+        ["Accuracy", pct("accuracy"), "Overall correctness in distinguishing normal vs. threat traffic."],
+        ["Precision", pct("precision"), "Share of flagged flows that were real attacks (low false-positive rate)."],
+        ["Recall", pct("recall"), "Share of real attacks that were caught (low false-negative rate)."],
+        ["F1 Score", pct("f1_score"), "Harmonic mean of precision and recall."]
     ]
     cv_table = Table(cv_data, colWidths=[100, 100, 260])
     cv_table.setStyle(TableStyle([
@@ -119,7 +144,7 @@ async def download_report(current_user: dict = Depends(require_admin)):
     
     table_data = [["Origin IP Address", "Timestamp", "Reason for Isolation"]]
     for b in blocks[:15]:
-        table_data.append([b['ip'], b['timestamp'], b['reason']])
+        table_data.append([b['ip'], _fmt_ts(b['timestamp']), Paragraph(escape(str(b['reason'] or '')), ParagraphStyle('cell', parent=styles['Normal'], fontSize=9))])
         
     if len(table_data) > 1:
         t = Table(table_data, colWidths=[120, 140, 200])
@@ -139,4 +164,5 @@ async def download_report(current_user: dict = Depends(require_admin)):
     # Build the PDF
     doc.build(elements)
     
-    return FileResponse(path=file_path, filename="AegisNet_Executive_Report.pdf", media_type='application/pdf')
+    return FileResponse(path=file_path, filename="AegisNet_Executive_Report.pdf", media_type='application/pdf',
+                        background=BackgroundTask(os.unlink, file_path))
