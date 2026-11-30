@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { ShieldAlert, Server, Activity, Shield, FileText, BarChart2, LayoutDashboard, LogOut, Zap, Settings as SettingsIcon, BookOpen, HelpCircle } from 'lucide-react';
+import { ShieldAlert, Server, FileText, BarChart2, LayoutDashboard, LogOut, Zap, Settings as SettingsIcon, HelpCircle, WifiOff } from 'lucide-react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -15,8 +15,16 @@ import Endpoints from './Endpoints';
 import Mascot from './components/Mascot';
 import ChatbotModal from './components/ChatbotModal';
 import HelpModal from './components/HelpModal';
-import AnimeBackground from './components/AnimeBackground';
+import DefconBanner from './components/DefconBanner';
+import PipelineStrip from './components/PipelineStrip';
 import { API_URL, WS_URL } from './config';
+
+const TABS = [
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'analytics', label: 'Analytics', icon: BarChart2 },
+  { id: 'endpoints', label: 'Endpoints', icon: Server },
+  { id: 'settings', label: 'Settings', icon: SettingsIcon },
+];
 
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem('token') || null);
@@ -158,6 +166,7 @@ export default function App() {
       a.href = url;
       a.download = 'AegisNet_Executive_Report.pdf';
       a.click();
+      window.URL.revokeObjectURL(url); // free memory
     } catch (e) { alert(e.message); }
   };
 
@@ -166,6 +175,22 @@ export default function App() {
     threats: threats.slice(-5),
     endpoints,
   }), [threats, endpoints]);
+
+  // Threat intensity series for the chart. Computed once per flow update (and deterministic),
+  // so the line no longer jumps randomly every time the page re-renders.
+  const chartData = useMemo(() => {
+    let level = 0;
+    return flows.map((f, i) => {
+      const isThreat = Number(f.flow?.prediction) === 1;
+      if (isThreat) {
+        level = 100;
+      } else {
+        level = level * 0.85;
+        if (level < 5) level = 3 + ((i * 7) % 5); // small steady baseline
+      }
+      return { time: i, intensity: Number(level.toFixed(1)) };
+    });
+  }, [flows]);
 
   if (!token) {
     return <AuthPage onLogin={(t, r) => { 
@@ -176,32 +201,14 @@ export default function App() {
     }} />;
   }
 
-  const safeNumber = (val) => (typeof val === 'number' && !isNaN(val)) ? val : 0;
-  
-  let currentIntensity = 0;
-  const chartData = flows.map((f, i) => {
-    const isThreat = safeNumber(f.flow?.prediction) === 1;
-    if (isThreat) {
-      currentIntensity = 100;
-    } else {
-      // Exponential decay + small baseline jitter
-      currentIntensity = Math.max(0, currentIntensity * 0.85);
-      if (currentIntensity < 5) currentIntensity = Math.random() * 8 + 2; 
-    }
-    return {
-      time: i,
-      intensity: currentIntensity.toFixed(1),
-      status: isThreat ? "ATTACK" : "NORMAL"
-    };
-  });
-
   const latestThreat = threats.length > 0 ? threats[threats.length - 1] : null;
-  const isAttack = flows.length > 0 && flows[flows.length - 1].flow?.prediction === 1;
+  const isAttack = flows.length > 0 && Number(flows[flows.length - 1].flow?.prediction) === 1;
   const now = Date.now();
   const hasApt = latestThreat && JSON.stringify(latestThreat).includes('APT') && (now - latestThreat.timestamp < 15000);
 
   return (
     <div className="min-h-screen bg-[#060a13] text-slate-200 font-sans overflow-x-hidden relative">
+      <DefconBanner hasApt={hasApt} isAttack={isAttack} />
       <Mascot isUnderAttack={isAttack} hasApt={hasApt} onOpenChat={() => setIsChatOpen(true)} />
       <ChatbotModal 
         isOpen={isChatOpen} 
@@ -214,122 +221,106 @@ export default function App() {
         onClose={() => setIsHelpOpen(false)} 
         activeTab={activeTab} 
       />
-      <AnimeBackground isAttack={isAttack} hasApt={hasApt} />
-      <motion.div 
-        animate={{ scale: [1, 1.3, 1], opacity: [0.12, 0.25, 0.12], x: [0, 30, 0] }}
-        transition={{ duration: 10, repeat: Infinity, ease: "easeInOut" }}
-        className="fixed top-[-15%] left-[-5%] w-[45%] h-[45%] bg-violet-600/25 blur-[140px] rounded-full pointer-events-none z-0" 
-      />
-      <motion.div 
-        animate={{ scale: [1, 1.2, 1], opacity: [0.08, 0.2, 0.08], y: [0, -40, 0] }}
-        transition={{ duration: 14, repeat: Infinity, ease: "easeInOut" }}
-        className="fixed bottom-[-15%] right-[-5%] w-[45%] h-[45%] bg-cyan-500/20 blur-[140px] rounded-full pointer-events-none z-0" 
-      />
-      <motion.div 
-        animate={{ scale: [1, 1.15, 1], opacity: [0.05, 0.15, 0.05] }}
-        transition={{ duration: 18, repeat: Infinity, ease: "easeInOut" }}
-        className="fixed top-[40%] left-[30%] w-[30%] h-[30%] bg-fuchsia-500/15 blur-[120px] rounded-full pointer-events-none z-0" 
-      />
+      {/* Static soft glows (cheap to render; the old animated grid + blobs were heavy) */}
+      <div className="fixed top-[-15%] left-[-5%] w-[45%] h-[45%] bg-violet-600/15 blur-[140px] rounded-full pointer-events-none z-0" />
+      <div className="fixed bottom-[-15%] right-[-5%] w-[45%] h-[45%] bg-cyan-500/10 blur-[140px] rounded-full pointer-events-none z-0" />
 
       <div className="max-w-[1600px] mx-auto p-6 relative z-10 space-y-6">
         
         {/* Header */}
-        <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800/50 pb-4">
+        <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-800/60 pb-4">
           <div className="flex items-center gap-4">
-            <motion.div 
-              initial={{ rotate: -90, scale: 0 }}
-              animate={{ rotate: 0, scale: 1 }}
-              transition={{ type: "spring" }}
-              className="p-3 bg-gradient-to-br from-violet-500/20 to-fuchsia-500/20 rounded-xl border border-violet-500/30 shadow-[0_0_20px_rgba(139,92,246,0.25)]"
-            >
+            <div className="p-3 bg-violet-500/15 rounded-xl border border-violet-500/30">
               <ShieldAlert className="w-8 h-8 text-violet-400" />
-            </motion.div>
+            </div>
             <div>
-              <h1 className="text-3xl font-black text-transparent bg-clip-text bg-gradient-to-r from-violet-400 via-fuchsia-400 to-cyan-400 tracking-tight">
-                AegisNet
-              </h1>
-              <p className="text-slate-400 text-sm font-medium tracking-wider uppercase">ATM Network Fraud Defense</p>
+              <h1 className="text-3xl font-black text-slate-50 tracking-tight">AegisNet</h1>
+              <p className="text-slate-400 text-xs font-medium tracking-wider uppercase">
+                Extended Detection &amp; Response for ATM Networks
+              </p>
             </div>
           </div>
-          
-          <div className="flex items-center gap-3">
-            {/* Connection status indicator */}
-            <div className="flex items-center gap-2 text-xs px-3 py-1.5 rounded-full border border-slate-700/40 bg-slate-900/50">
-              <motion.span 
-                animate={{ scale: [1, 1.3, 1] }}
-                transition={{ duration: 2, repeat: Infinity }}
-                className={`w-2 h-2 rounded-full ${status === 'connected' ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.7)]' : 'bg-red-400'}`}
+
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Connection status */}
+            <div
+              className="flex items-center gap-2 text-xs px-3 py-1.5 rounded-full border border-slate-700/40 bg-slate-900/60"
+              role="status"
+              aria-live="polite"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  status === 'connected'
+                    ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.7)]'
+                    : status === 'connecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-red-400 animate-pulse'
+                }`}
               />
-              <span className="text-slate-400">{status === 'connected' ? 'Live' : 'Reconnecting...'}</span>
+              <span className="text-slate-300">
+                {status === 'connected' ? 'Live' : status === 'connecting' ? 'Connecting...' : 'Reconnecting...'}
+              </span>
             </div>
 
-            <div className="flex bg-[#0d1424]/80 rounded-xl p-1 border border-slate-700/30 backdrop-blur">
-              <motion.button 
-                whileHover={{ scale: 1.05, boxShadow: '0 0 15px rgba(139,92,246,0.3)' }}
-                onClick={() => setActiveTab('dashboard')}
-                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all duration-300 ${activeTab === 'dashboard' ? 'bg-gradient-to-r from-violet-600 to-fuchsia-600 shadow-lg shadow-violet-900/40 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-              >
-                <LayoutDashboard size={16} /> Dashboard
-              </motion.button>
-              <motion.button 
-                whileHover={{ scale: 1.05, boxShadow: '0 0 15px rgba(6,182,212,0.3)' }}
-                onClick={() => setActiveTab('analytics')}
-                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all duration-300 ${activeTab === 'analytics' ? 'bg-gradient-to-r from-cyan-600 to-blue-600 shadow-lg shadow-cyan-900/40 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-              >
-                <BarChart2 size={16} /> Analytics
-              </motion.button>
-              <motion.button 
-                whileHover={{ scale: 1.05, boxShadow: '0 0 15px rgba(16,185,129,0.3)' }}
-                onClick={() => setActiveTab('endpoints')}
-                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all duration-300 ${activeTab === 'endpoints' ? 'bg-gradient-to-r from-emerald-600 to-teal-600 shadow-lg shadow-emerald-900/40 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-              >
-                <Server size={16} /> Endpoints
-              </motion.button>
-              <motion.button 
-                whileHover={{ scale: 1.05, boxShadow: '0 0 15px rgba(217,70,239,0.3)' }}
-                onClick={() => setActiveTab('settings')}
-                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all duration-300 ${activeTab === 'settings' ? 'bg-gradient-to-r from-fuchsia-600 to-pink-600 shadow-lg shadow-fuchsia-900/40 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-              >
-                <SettingsIcon size={16} /> Settings
-              </motion.button>
-            </div>
-            
+            {/* Tabs */}
+            <nav className="flex bg-[#0d1424]/80 rounded-xl p-1 border border-slate-700/30" aria-label="Main navigation">
+              {TABS.map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  onClick={() => setActiveTab(id)}
+                  aria-current={activeTab === id ? 'page' : undefined}
+                  className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold ${
+                    activeTab === id
+                      ? 'bg-violet-600 text-white shadow-lg shadow-violet-900/40'
+                      : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <Icon size={16} /> {label}
+                </button>
+              ))}
+            </nav>
+
             {role === 'admin' && (
-              <motion.button 
-                whileHover={{ scale: 1.05 }}
-                whileTap={{ scale: 0.95 }}
+              <button
                 onClick={handleDownloadReport}
-                className="flex items-center gap-2 bg-[#0d1424]/80 hover:bg-slate-800 backdrop-blur border border-emerald-500/30 text-emerald-300 px-4 py-2 rounded-xl text-sm font-bold transition-all shadow-lg hover:shadow-emerald-900/30"
+                className="flex items-center gap-2 bg-[#0d1424]/80 hover:bg-slate-800 border border-emerald-500/30 text-emerald-300 px-4 py-2 rounded-xl text-sm font-semibold"
               >
                 <FileText size={16} className="text-emerald-400" />
                 Audit PDF
-              </motion.button>
+              </button>
             )}
 
-            <motion.button
-              whileHover={{ scale: 1.05 }}
-              whileTap={{ scale: 0.95 }}
+            <button
               onClick={() => setIsHelpOpen(true)}
-              className="flex items-center gap-2 bg-blue-900/30 hover:bg-blue-800/40 border border-blue-500/30 text-blue-400 px-4 py-2 rounded-xl text-sm font-bold transition-colors"
+              className="flex items-center gap-2 bg-blue-900/30 hover:bg-blue-800/40 border border-blue-500/30 text-blue-300 px-4 py-2 rounded-xl text-sm font-semibold"
             >
-              <HelpCircle size={16} /> Help?
-            </motion.button>
-            
-            <motion.button
-              whileHover={{ scale: 1.05 }}
-              whileTap={{ scale: 0.95 }}
-              onClick={() => { 
-                setToken(null); 
-                setRole(null); 
+              <HelpCircle size={16} /> Help
+            </button>
+
+            <button
+              onClick={() => {
+                setToken(null);
+                setRole(null);
                 localStorage.removeItem('token');
                 localStorage.removeItem('role');
               }}
-              className="flex items-center gap-2 bg-rose-950/30 hover:bg-rose-900/40 border border-rose-500/20 text-rose-400 px-4 py-2 rounded-xl text-sm font-bold transition-colors"
+              title="Sign out"
+              aria-label="Sign out"
+              className="flex items-center gap-2 bg-rose-950/30 hover:bg-rose-900/40 border border-rose-500/20 text-rose-400 px-3 py-2 rounded-xl text-sm font-semibold"
             >
               <LogOut size={16} />
-            </motion.button>
+            </button>
           </div>
         </header>
+
+        {status === 'disconnected' && (
+          <div role="alert" className="flex items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">
+            <WifiOff size={18} className="text-amber-400 shrink-0" />
+            <span>
+              Live feed disconnected. Make sure the backend is running (port 8000). Retrying every 5 seconds.
+            </span>
+          </div>
+        )}
 
         <AnimatePresence mode="wait">
           {activeTab === 'dashboard' ? (
@@ -341,6 +332,14 @@ export default function App() {
               transition={{ duration: 0.3 }}
               className="space-y-6"
             >
+              <PipelineStrip
+                totalFlows={stats.totalFlows}
+                threatCount={stats.threatCount}
+                aiReports={threats.filter(t => t.cognitive_report).length}
+                blockedCount={blockedIPs.length}
+                isAttack={isAttack}
+              />
+
               <StatsOverview 
                 totalFlows={stats.totalFlows} 
                 threatCount={stats.threatCount} 
@@ -352,7 +351,7 @@ export default function App() {
                 <div className="lg:col-span-7 flex flex-col gap-6">
                   <MapWidget threats={threats} />
 
-                  <div className="bg-[#0d1424]/80 backdrop-blur-xl glow-border rounded-2xl p-4 h-[250px] flex flex-col shadow-[0_0_25px_rgba(139,92,246,0.2)]">
+                  <div className="bg-[#0d1424]/80 backdrop-blur-xl glow-border rounded-2xl p-4 h-[250px] flex flex-col">
                     <div className="flex items-center justify-between mb-2">
                       <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
                         <Zap className="text-amber-400" size={16} />
@@ -384,6 +383,7 @@ export default function App() {
                             contentStyle={{backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: '8px'}} 
                             itemStyle={{color: '#e2e8f0', fontWeight: 'bold'}} 
                             labelStyle={{display: 'none'}}
+                            formatter={(v) => [`${v}%`, 'Threat intensity']}
                           />
                           <Area 
                             type="monotone" 
@@ -400,7 +400,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="bg-[#0d1424]/80 backdrop-blur-xl glow-border rounded-2xl p-4 flex flex-col flex-1 min-h-[250px] shadow-[0_0_25px_rgba(6,182,212,0.2)]">
+                  <div className="bg-[#0d1424]/80 backdrop-blur-xl glow-border rounded-2xl p-4 flex flex-col flex-1 min-h-[250px]">
                     <h3 className="text-sm font-bold text-slate-100 mb-3 flex items-center gap-2">
                       <Server className="text-cyan-400" size={16} />
                       Raw Flow Stream
@@ -416,6 +416,13 @@ export default function App() {
                           </tr>
                         </thead>
                         <tbody>
+                          {flows.length === 0 && (
+                            <tr>
+                              <td colSpan={4} className="px-2 py-8 text-center text-slate-500">
+                                Waiting for network traffic...
+                              </td>
+                            </tr>
+                          )}
                           {[...flows].reverse().slice(0, 10).map((f, i) => {
                             const isAptDetected = f.flow?.src_ip?.includes('[OSINT: APT DETECTED]') || f.flow?.dst_ip?.includes('[OSINT: APT DETECTED]') || (f.flow?.tags && f.flow.tags.some(t => t.includes('APT DETECTED')));
                             const renderAptTag = (text) => {
@@ -435,7 +442,7 @@ export default function App() {
                             return (
                               <motion.tr 
                                 key={f.timestamp + "-" + i} 
-                                whileHover={{ scale: 1.01, backgroundColor: 'rgba(139,92,246,0.1)' }}
+                                whileHover={{ backgroundColor: 'rgba(139,92,246,0.08)' }}
                                 transition={{ type: "spring", stiffness: 300 }}
                                 className={`border-b border-slate-800/50 transition-colors ${isAptDetected ? 'bg-rose-950/20' : ''}`}
                               >
@@ -484,6 +491,10 @@ export default function App() {
             <Settings key="settings" token={token} />
           )}
         </AnimatePresence>
+
+        <footer className="border-t border-slate-800/60 pt-4 pb-2 text-center text-xs text-slate-500">
+          AegisNet XDR - ML detection (XGBoost) + LLM analysis (Groq / Gemini) + human-in-the-loop response
+        </footer>
       </div>
     </div>
   );

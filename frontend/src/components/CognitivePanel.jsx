@@ -1,32 +1,34 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
-import { BrainCircuit, CheckCircle2, ShieldAlert, Copy, Check, HelpCircle, ThumbsUp, ThumbsDown } from 'lucide-react';
+import { BrainCircuit, CheckCircle2, ShieldAlert, Copy, Check, MessageSquareText, ThumbsUp, ThumbsDown, AlertCircle } from 'lucide-react';
 import ChatbotModal from './ChatbotModal';
 import MitreMatrix from './MitreMatrix';
 import { API_URL } from '../config';
 
 const CognitivePanel = ({ latestThreat, token }) => {
   const [copied, setCopied] = useState(false);
-  const [typedText, setTypedText] = useState("");
   const [isChatOpen, setIsChatOpen] = useState(false);
-  const [feedbackState, setFeedbackState] = useState(null); // null | 'submitting' | 'thankyou'
-  
+  const [feedbackState, setFeedbackState] = useState(null); // null | 'submitting' | 'thankyou' | 'error'
+
   const report = latestThreat?.cognitive_report;
-  
+  // The LLM can return a partial report, so never assume these fields exist
+  const mitigation = Array.isArray(report?.Recommended_Mitigation)
+    ? report.Recommended_Mitigation
+    : report?.Recommended_Mitigation
+    ? [String(report.Recommended_Mitigation)]
+    : [];
+  const analysisText = report?.Threat_Analysis || '';
+
+  // New threat arrived: reset the analyst verdict buttons
   useEffect(() => {
     setFeedbackState(null);
-    if (!report?.Threat_Analysis) {
-      setTypedText("");
-      return;
-    }
-    setTypedText(report.Threat_Analysis);
-  }, [latestThreat?.timestamp, report]);
+  }, [latestThreat?.timestamp]);
 
   const handleFeedback = async (isTruePositive) => {
     if (!latestThreat?.timestamp) return;
     setFeedbackState('submitting');
     try {
-      await fetch(`${API_URL}/api/feedback`, {
+      const res = await fetch(`${API_URL}/api/feedback`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -38,42 +40,42 @@ const CognitivePanel = ({ latestThreat, token }) => {
           features: latestThreat?.features || {}
         })
       });
+      // Only say "thank you" if the server really accepted the verdict
+      setFeedbackState(res.ok ? 'thankyou' : 'error');
     } catch (e) {
       console.error('Failed to send feedback', e);
-    } finally {
-      setFeedbackState('thankyou');
-      setTimeout(() => {
-        setFeedbackState(null);
-      }, 4000);
+      setFeedbackState('error');
     }
+    setTimeout(() => setFeedbackState(null), 4000);
   };
 
   const handleCopy = () => {
     if (!report) return;
-    const text = `THREAT REPORT: ${latestThreat.attack_type}\n\nANALYSIS: ${report.Threat_Analysis}\n\nCONFIDENCE: ${report.Confidence_Validation}\n\nMITIGATION:\n- ${report.Recommended_Mitigation.join('\n- ')}`;
-    navigator.clipboard.writeText(text);
+    const text = `THREAT REPORT: ${latestThreat.attack_type}\n\nANALYSIS: ${analysisText}\n\nCONFIDENCE: ${report.Confidence_Validation || 'n/a'}\n\nMITIGATION:\n- ${mitigation.join('\n- ')}`;
+    navigator.clipboard?.writeText(text);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   return (
-    <div className="bg-[#0d1424]/80 backdrop-blur-xl border border-slate-700/30 rounded-2xl p-4 flex flex-col h-[400px]" style={{ boxShadow: '0 0 30px rgba(139,92,246,0.06)' }}>
+    <div className="bg-[#0d1424]/80 backdrop-blur-xl border border-slate-700/30 rounded-2xl p-4 flex flex-col h-[400px]">
       <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-700/30 flex-wrap gap-2">
-        <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
-          <BrainCircuit className="text-violet-400" size={20} />
-          Cognitive AI Analysis
-        </h3>
+        <div>
+          <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
+            <BrainCircuit className="text-violet-400" size={20} />
+            Cognitive AI Analysis
+          </h3>
+          <p className="text-[11px] text-slate-500 mt-0.5">LLM explanation. The analyst verdict is stored for model retraining.</p>
+        </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <motion.button 
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={() => setIsChatOpen(true)}
+          <button 
+                        onClick={() => setIsChatOpen(true)}
             disabled={!report}
-            className="text-xs bg-gradient-to-r from-violet-600/40 to-fuchsia-600/40 hover:from-violet-500/50 hover:to-fuchsia-500/50 text-violet-200 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-40 border border-violet-500/20 font-medium"
+            className="text-xs bg-violet-600/30 hover:bg-violet-500/40 text-violet-100 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-40 border border-violet-500/20 font-medium"
           >
-            <HelpCircle size={14} />
-            Need Help?
-          </motion.button>
+            <MessageSquareText size={14} />
+            Ask Copilot
+          </button>
 
           {feedbackState === 'thankyou' ? (
             <motion.div
@@ -82,30 +84,31 @@ const CognitivePanel = ({ latestThreat, token }) => {
               className="text-xs bg-emerald-500/20 text-emerald-300 px-3 py-1.5 rounded-lg border border-emerald-500/30 font-bold flex items-center gap-1.5"
             >
               <CheckCircle2 size={14} className="text-emerald-400" />
-              Thank you!
+              Verdict saved
             </motion.div>
+          ) : feedbackState === 'error' ? (
+            <div className="text-xs bg-rose-500/15 text-rose-300 px-3 py-1.5 rounded-lg border border-rose-500/30 font-bold flex items-center gap-1.5">
+              <AlertCircle size={14} />
+              Could not save, try again
+            </div>
           ) : (
             <>
-              <motion.button
-                whileHover={{ scale: 1.05 }}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => handleFeedback(true)}
+              <button
+                                onClick={() => handleFeedback(true)}
                 disabled={!report || feedbackState === 'submitting'}
                 className="text-xs bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-40 border border-emerald-500/30 font-medium"
               >
                 <ThumbsUp size={13} className="text-emerald-400" />
-                True Positive
-              </motion.button>
-              <motion.button
-                whileHover={{ scale: 1.05 }}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => handleFeedback(false)}
+                Confirm Threat
+              </button>
+              <button
+                                onClick={() => handleFeedback(false)}
                 disabled={!report || feedbackState === 'submitting'}
                 className="text-xs bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-40 border border-rose-500/30 font-medium"
               >
                 <ThumbsDown size={13} className="text-rose-400" />
                 False Positive
-              </motion.button>
+              </button>
             </>
           )}
 
@@ -123,13 +126,8 @@ const CognitivePanel = ({ latestThreat, token }) => {
       <div className="flex-1 overflow-y-auto pr-2 custom-scrollbar">
         {!report ? (
           <div className="h-full flex items-center justify-center text-slate-500 text-sm flex-col gap-3">
-            <motion.div
-              animate={{ rotate: [0, 360] }}
-              transition={{ duration: 20, repeat: Infinity, ease: "linear" }}
-            >
-              <BrainCircuit size={48} className="text-slate-700" />
-            </motion.div>
-            <p>Waiting for threat detection...</p>
+            <BrainCircuit size={48} className="text-slate-700" />
+            <p>No active threat. The Cognitive Engine runs when the ML model flags an attack.</p>
           </div>
         ) : (
           <motion.div 
@@ -139,7 +137,7 @@ const CognitivePanel = ({ latestThreat, token }) => {
             className="space-y-4"
           >
             <div>
-              <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-1">Target Identified</h4>
+              <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-1">Detected Attack</h4>
               <p className="text-rose-400 font-bold text-base">{latestThreat.attack_type}</p>
             </div>
             
@@ -148,7 +146,7 @@ const CognitivePanel = ({ latestThreat, token }) => {
                 <ShieldAlert size={14} className="text-amber-400" /> Threat Analysis
               </h4>
               <p className="text-slate-300 text-sm leading-relaxed border-l-2 border-violet-500/40 pl-3 py-1">
-                {typedText.split('[OSINT: APT DETECTED]').map((part, i, arr) => (
+                {(analysisText || 'Analysis pending...').split('[OSINT: APT DETECTED]').map((part, i, arr) => (
                   <React.Fragment key={i}>
                     {part}
                     {i < arr.length - 1 && (
@@ -166,14 +164,14 @@ const CognitivePanel = ({ latestThreat, token }) => {
                 <CheckCircle2 size={14} className="text-emerald-400" /> Confidence
               </h4>
               <p className="text-emerald-300 text-sm bg-emerald-900/20 inline-block px-3 py-1 rounded-lg border border-emerald-500/20">
-                {report.Confidence_Validation}
+                {report.Confidence_Validation || 'Not provided'}
               </p>
             </div>
 
             <div>
               <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">Recommended Mitigation</h4>
               <ul className="space-y-2">
-                {report.Recommended_Mitigation.map((step, i) => (
+                {mitigation.map((step, i) => (
                   <motion.li 
                     initial={{ opacity: 0, x: 10 }}
                     animate={{ opacity: 1, x: 0 }}
@@ -200,8 +198,8 @@ const CognitivePanel = ({ latestThreat, token }) => {
           token={token}
           initialContext={{
             attack_type: latestThreat.attack_type,
-            analysis: report.Threat_Analysis,
-            mitigation: report.Recommended_Mitigation.join(', ')
+            analysis: analysisText,
+            mitigation: mitigation.join(', ')
           }} 
         />
       )}
